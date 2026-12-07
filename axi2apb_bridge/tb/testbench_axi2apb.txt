@@ -1,0 +1,197 @@
+// Code your testbench here
+// or browse Examples
+`timescale 1ns/1ps
+module tb;
+    parameter N_TRANS=4;
+    parameter BURST_LENGTH=4; // AXI LEN: 4 means five beats
+    parameter FIFO_DEPTH=4;
+    parameter APB_WAIT=2;
+    parameter A_HALF=3, P_HALF=5;
+    localparam ADDR_WIDTH=32, DATA_WIDTH=32, ID_SIZE=5, STRB_SIZE=4;
+    localparam BEATS=BURST_LENGTH+1;
+    localparam MEM_DEPTH=4096;
+    localparam GAP=BEATS*4;
+    reg aclk=0,pclk=0,arst=0,prst=1;
+    always #A_HALF aclk=~aclk;
+    always #P_HALF pclk=~pclk;
+    reg [ID_SIZE-1:0] awid=0,wid=0,arid=0;
+    reg [31:0] awaddr=0,wdata=0,araddr=0;
+    reg [7:0] awburst_length=0,arburst_length=0;
+    reg [3:0] awburst_size=2,arburst_size=2;
+    reg [1:0] awburst_type=1,arburst_type=1;
+    reg awvalid=0,wvalid=0,wlast=0,bready=0,arvalid=0,rready=0;
+    reg [3:0] wstrb=15;
+    wire awready,wready,bvalid,arready,rvalid,rlast;
+    wire [ID_SIZE-1:0] bid,rid;
+    wire [1:0] bresp,rresp;
+    wire [31:0] rdata;
+    wire [3:0] rstrb,psel;
+    wire [31:0] paddr,pwdata,prdata;
+    wire pwrite,penable,pready,pslverr;
+    axi2apb #(.DATA_DEPTH(FIFO_DEPTH)) dut(
+        .aclk(aclk),.arst(arst),
+        .awid(awid),.awaddr(awaddr),.awburst_length(awburst_length),
+        .awburst_size(awburst_size),.awburst_type(awburst_type),
+        .awvalid(awvalid),.awready(awready),
+        .wid(wid),.wdata(wdata),.wstrb(wstrb),.wlast(wlast),
+        .wvalid(wvalid),.wready(wready),
+        .bid(bid),.bresp(bresp),.bvalid(bvalid),.bready(bready),
+        .arid(arid),.araddr(araddr),.arburst_length(arburst_length),
+        .arburst_size(arburst_size),.arburst_type(arburst_type),
+        .arvalid(arvalid),.arready(arready),
+        .rid(rid),.rdata(rdata),.rstrb(rstrb),.rlast(rlast),
+        .rresp(rresp),.rvalid(rvalid),.rready(rready),
+        .pclk(pclk),.prst(prst),.psel(psel),.paddr(paddr),
+        .pwdata(pwdata),.prdata(prdata),.pwrite(pwrite),
+        .penable(penable),.pready(pready));
+    apb_mem #(.DEPTH(MEM_DEPTH),.WAIT_CYCLES(APB_WAIT)) mem0(
+        .pclk(pclk),.prst(prst),.psel(psel[0]),.penable(penable),
+        .pwrite(pwrite),.paddr(paddr),.pwdata(pwdata),
+        .prdata(prdata),.pready(pready),.pslverr(pslverr));
+    initial begin 
+
+      $dumpfile("axi2apb.vcd");
+
+      $dumpvars(0,tb);
+
+    end
+    reg [31:0] expected [0:MEM_DEPTH-1];
+    integer checks=0,apb_writes=0,apb_reads=0,b_checks=0;
+    integer t,i;
+    reg saw_qfull=0,saw_sfull=0;
+    // Monitor all transfers, not just values returned by tasks.
+    always @(posedge aclk) if(!dut.ra) begin
+        if(dut.qfull) saw_qfull<=1;
+    end
+    always @(posedge pclk) if(!dut.rp) begin
+        if(dut.sfull) saw_sfull<=1;
+        if(psel[0] && penable && pready) begin
+            if(pslverr) $fatal(1,"Unexpected APB address error");
+            if(pwrite) apb_writes=apb_writes+1;
+            else apb_reads=apb_reads+1;
+        end
+    end
+    // AXI R must remain stable throughout backpressure.
+    reg was_stalled=0;
+    reg [31:0] saved_data;
+    reg [ID_SIZE-1:0] saved_id;
+    reg saved_last;
+    always @(posedge aclk) begin
+        if(dut.ra) was_stalled<=0;
+        else begin
+            if(was_stalled && (!rvalid || rdata!==saved_data ||
+                               rid!==saved_id || rlast!==saved_last))
+                $fatal(1,"R channel changed during backpressure");
+            was_stalled<=rvalid && !rready;
+            saved_data<=rdata; saved_id<=rid; saved_last<=rlast;
+        end
+    end
+    // APB address/control/data must remain stable from SETUP through ACCESS.
+    reg apb_pending=0;
+    reg [31:0] saved_addr,saved_pwdata;
+    reg saved_write;
+    always @(posedge pclk) begin
+        if(dut.rp) apb_pending<=0;
+        else begin
+            if(apb_pending && (!psel[0] || !penable || paddr!==saved_addr ||
+                               pwrite!==saved_write || pwdata!==saved_pwdata))
+                $fatal(1,"APB changed before transfer completion");
+            apb_pending<=psel[0] && (!penable || !pready);
+            saved_addr<=paddr; saved_pwdata<=pwdata; saved_write<=pwrite;
+        end
+    end
+
+    // One AW, then LEN+1 W beats. Only change signals on falling edges.
+    task write_burst(input integer txn);
+        integer k,idx;
+        reg [31:0] base,value;
+        reg [ID_SIZE-1:0] id;
+        begin
+            base=32'h10+txn*GAP;
+            id=txn%31+1;
+            @(negedge aclk);
+            awid=id;awaddr=base;awburst_length=BURST_LENGTH;awvalid=1;
+            do @(posedge aclk); while(!awready);
+            @(negedge aclk);awvalid=0;
+            for(k=0;k<BEATS;k=k+1) begin
+                @(negedge aclk);
+                value=32'hA5A50000+txn*32'h100+k;
+                wid=id;wdata=value;wvalid=1;wlast=(k==BEATS-1);
+                do @(posedge aclk); while(!wready);
+                idx=(base+k*4)/4;
+                expected[idx]=value;
+            end
+            @(negedge aclk);wvalid=0;wlast=0;
+            // Hold BREADY low to exercise a delayed response acceptance.
+            repeat(8) @(negedge aclk);
+            bready=1;
+            do @(posedge aclk); while(!bvalid);
+            if(bid!==id || bresp!==0) $fatal(1,"Incorrect B response");
+            // All APB writes for this burst must be finished before BVALID.
+            if(apb_writes!=(txn+1)*BEATS) $fatal(1,"B response arrived too early");
+            b_checks=b_checks+1;
+            @(negedge aclk);bready=0;
+            $display("WRITE burst %0d completed: base=%h beats=%0d",txn,base,BEATS);
+        end
+    endtask
+
+    // One AR, then LEN+1 R handshakes, including deliberate backpressure.
+    task read_burst(input integer txn);
+        integer k,idx;
+        reg [31:0] base;
+        reg [ID_SIZE-1:0] id;
+        begin
+            base=32'h10+txn*GAP;
+            id=txn%31+1;
+            @(negedge aclk);
+            arid=id;araddr=base;arburst_length=BURST_LENGTH;arvalid=1;
+            do @(posedge aclk); while(!arready);
+            @(negedge aclk);arvalid=0;
+            for(k=0;k<BEATS;k=k+1) begin
+                @(negedge aclk);rready=0;
+                // Long first stall fills response FIFO for longer bursts.
+                repeat(k==0 ? 100 : 3) @(negedge aclk);
+                rready=1;
+                do @(posedge aclk); while(!rvalid);
+                idx=(base+k*4)/4;
+                if(rdata!==expected[idx] || rid!==id || rresp!==0 ||
+                   rlast!==(k==BEATS-1))
+                    $fatal(1,"READ txn=%0d beat=%0d addr=%h got=%h expected=%h id=%0d last=%b",
+                           txn,k,base+k*4,rdata,expected[idx],rid,rlast);
+                checks=checks+1;
+                $display("MATCH txn=%0d beat=%0d addr=%h data=%h last=%b",
+                         txn,k,base+k*4,rdata,rlast);
+            end
+            @(negedge aclk);rready=0;
+        end
+    endtask
+
+    initial begin
+        $dumpfile("wave.vcd");$dumpvars(0,tb);
+        if(N_TRANS<1 || BURST_LENGTH<0 || BURST_LENGTH>255 ||
+           16+N_TRANS*GAP>MEM_DEPTH*4)
+            $fatal(1,"Test parameters exceed valid length/address range");
+        repeat(5) @(negedge aclk);
+        arst=1;
+        repeat(5) @(negedge pclk);
+        prst=0;
+        repeat(5) @(negedge aclk);
+        // Simple requested ordering: N writes followed by N reads.
+        for(t=0;t<N_TRANS;t=t+1) write_burst(t);
+        for(t=0;t<N_TRANS;t=t+1) read_burst(t);
+        repeat(20) @(negedge aclk);
+        if(checks!=N_TRANS*BEATS || b_checks!=N_TRANS ||
+           apb_writes!=N_TRANS*BEATS || apb_reads!=N_TRANS*BEATS)
+            $fatal(1,"Wrong transaction/beat counts");
+        if(dut.request_fifo.overflow || dut.request_fifo.underflow ||
+           dut.response_fifo.overflow || dut.response_fifo.underflow)
+            $fatal(1,"FIFO overflow/underflow");
+        if(rvalid || bvalid) $fatal(1,"Unexpected extra AXI response");
+        $display("PASS: %0d write bursts, %0d read bursts, %0d read matches, %0d B responses",
+                  N_TRANS,N_TRANS,checks,b_checks);
+        $display("APB writes=%0d reads=%0d; FIFO full coverage: request=%b response=%b",
+                  apb_writes,apb_reads,saw_qfull,saw_sfull);
+        $finish;
+    end
+    initial begin #10000000;$fatal(1,"TIMEOUT: test did not finish");end
+endmodule
