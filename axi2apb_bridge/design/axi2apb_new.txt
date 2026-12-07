@@ -1,0 +1,370 @@
+
+typedef enum bit[1:0]{
+	READ,
+	WRITE
+	}wr_rd;
+typedef enum bit[1:0]{
+	FIXED,
+	INCR,
+	WRAP,
+	RSVD_BURST
+	}burst_type;
+
+typedef enum bit[1:0]{
+	NORMAL,
+	EXCLUSIVE,
+	LOCKED,
+	RSVD_LOCK
+	}lock;
+
+typedef enum bit[1:0]{
+	OKAY,
+	EX_OKAY,
+	SLAVE_ERR,
+	DECODE_ERR
+	}resp;
+
+
+module axi2apb(
+aclk,arst,
+//----------------WRITE_ADDR( AW )---------------//	
+awid,awaddr,awburst_length,awburst_size,awburst_type,awvalid,awready,
+//----------------WRITE DATA CHANNEL( W )--------//
+wid,wdata,wstrb,wlast,wvalid,wready,
+//----------------WRITE RESP CHANNEL( B )--------//
+bid,bresp,bvalid,bready,
+//----------------READ ADDR CHANNEL( AR )--------//
+arid,araddr,arburst_length,arburst_size,arburst_type,arvalid,arready,
+//----------------READ DATA/RESP CHANNEL( R )----//
+rid,rdata,rstrb,rlast,rresp,rvalid,rready,
+
+//----------------SLAVE(APB) --------------------//
+pclk,psel,prst,paddr,pwdata,prdata,pwrite,penable,pready
+
+);
+//----------------parameters---------------------//
+parameter ADDR_WIDTH 	= 32;
+parameter DATA_WIDTH 	= 32;
+parameter DATA_DEPTH    = 32;
+parameter BURST_LENGTH 	= 4;
+parameter STRB_SIZE  	= DATA_WIDTH/8;
+parameter BURST_SIZE 	= $clog2(STRB_SIZE);
+parameter ID_SIZE    	= $clog2(ADDR_WIDTH);
+
+
+integer i;
+reg [DATA_WIDTH-1:0]mem[DATA_DEPTH-1:0];
+
+// I/O - ports
+input aclk;
+input arst;
+//-------WRITE_ADDR( AW )-------------------//	
+input [ID_SIZE-1:0]		awid;
+input [ADDR_WIDTH-1:0]	awaddr;
+input [7:0]				awburst_length;
+input [3:0]				awburst_size;
+input [1:0]				awburst_type;
+input 					awvalid;
+output reg				awready;
+//-------WRITE DATA CHANNEL( W )------------//
+input [ID_SIZE-1:0]		wid;
+input [DATA_WIDTH-1:0]	wdata;
+input [STRB_SIZE-1:0]	wstrb;
+input 					wlast;
+input 					wvalid;
+output reg 				wready;
+//-------WRITE RESP CHANNEL( B )------------//
+output reg [ID_SIZE-1:0]bid;
+output reg [1:0]		bresp;
+output reg 				bvalid;
+input					bready;
+//-------READ ADDR CHANNEL( AR )------------//
+input [ID_SIZE-1:0]   	arid;
+input [ADDR_WIDTH-1:0]	araddr;
+input [7:0] 			arburst_length;
+input [3:0]				arburst_size;
+input [1:0]				arburst_type;
+input 					arvalid;
+output reg 				arready;
+//-------READ DATA/RESP CHANNEL( R )--------//
+output reg [ID_SIZE-1:0] 	rid;
+output reg [DATA_WIDTH-1:0]	rdata;
+//input   [DATA_WIDTH-1:0]	rdata;
+output reg [STRB_SIZE-1:0]	rstrb;
+input 				 	 	rready;
+output reg				 	rlast;
+output reg [1:0]		 	rresp;
+output reg 				 	rvalid;
+//------------ APB -------------------------//
+input pclk;
+input prst;
+
+output reg [3:0]			psel;
+output reg [ADDR_WIDTH-1:0]	paddr;
+output reg [DATA_WIDTH-1:0]	pwdata;
+input      [DATA_WIDTH-1:0]	prdata;
+output reg 					pwrite;
+output reg 					penable;
+input	   					pready;
+
+axi_slave axi_s(
+		.aclk			(aclk)			,
+		.arst			(arst)			,
+		//WRITE ADDR CHANNEL ( AW )
+		.awid			(awid)			,
+		.awaddr			(awaddr)		,
+		.awburst_length	(awburst_length),
+		.awburst_size	(awburst_size)	,
+		.awburst_type	(awburst_type)	,
+		.awvalid		(awvalid)		,
+		.awready		(awready)		,
+		//WRITE DATA CHANNEL( W )
+		.wid			(wid)			,
+		.wdata			(wdata)			,
+		.wstrb			(wstrb)			,
+		.wlast			(wlast)			,
+		.wvalid			(wvalid)		,
+		.wready			(wready)		,
+		//WRITE RESP CHANNEL( B )
+		.bid			(bid)			,
+		.bresp			(bresp)			,	
+		.bvalid			(bvalid)		,
+		.bready			(bready)		,
+		//READ ADDR CHANNEL( AR )
+		.arid			(arid)			,
+		.araddr			(araddr)		,
+		.arburst_length	(arburst_length),
+		.arburst_size	(arburst_size)	,
+		.arburst_type	(arburst_type)	,
+		.arvalid		(arvalid)		,
+		.arready		(arready)		,
+		//READ DATA/RESP CHANNEL( R )
+		.rid			(rid)			,
+		.rdata			(rdata)			,
+		.rstrb			(rstrb)			,
+		.rlast			(rlast)			,
+		.rresp			(rresp)			,
+		.rvalid			(rvalid)		,
+		.rready			(rready)		
+		);
+
+
+//--------- fifo instance of write addr --------------
+    wire [DATA_WIDTH-1:0] fifo_awaddr;
+    wire fifo_full_awaddr, fifo_empty_awaddr;
+    wire fifo_overflow_awaddr, fifo_underflow_awaddr;
+    reg fifo_rd_en_awaddr;
+
+    asyn_fifo #(DATA_WIDTH, DATA_DEPTH) wr_addr_fifo (
+        .wr_clk(aclk),
+        .rd_clk(pclk),
+        .rst(prst),
+
+        .wr_en(awvalid),
+        .rd_en(fifo_rd_en_awaddr),
+
+        .wdata(awaddr),
+        .rdata(fifo_awaddr),
+
+        .full(fifo_full_awaddr),
+        .empty(fifo_empty_awaddr),
+        .overflow(fifo_overflow_awaddr),
+        .underflow(fifo_underflow_awaddr)
+        );
+        
+ //-------- fifo instance of write data --------
+    wire [DATA_WIDTH-1:0] fifo_wdata;
+    wire fifo_full_wdata, fifo_empty_wdata;
+    wire fifo_overflow_wdata, fifo_underflow_wdata;
+    reg fifo_rd_en_wdata;
+
+    // FIFO instance
+    asyn_fifo #(DATA_WIDTH, DATA_DEPTH) wr_data_fifo (
+        .wr_clk(aclk),
+        .rd_clk(pclk),
+        .rst(prst),
+
+        .wr_en(wvalid),
+        .rd_en(fifo_rd_en_wdata),
+
+        .wdata(wdata),
+        .rdata(fifo_wdata),
+
+        .full(fifo_full_wdata),
+        .empty(fifo_empty_wdata),
+        .overflow(fifo_overflow_wdata),
+        .underflow(fifo_underflow_wdata)
+        );
+       
+ //-------- fifo instance of READ ADDR ---------
+    wire [DATA_WIDTH-1:0] fifo_araddr;
+    wire fifo_full_araddr, fifo_empty_araddr;
+    wire fifo_overflow_araddr, fifo_underflow_araddr;
+    reg fifo_rd_en_araddr;
+
+    // FIFO instance
+    asyn_fifo #(DATA_WIDTH, DATA_DEPTH) ar_addr_fifo (
+        .wr_clk(aclk),
+        .rd_clk(pclk),
+        .rst(prst),
+
+        .wr_en(arvalid),
+        .rd_en(fifo_rd_en_araddr),
+
+        .wdata(araddr),
+        .rdata(fifo_araddr),
+
+        .full(fifo_full_araddr),
+        .empty(fifo_empty_araddr),
+        .overflow(fifo_overflow_araddr),
+        .underflow(fifo_underflow_araddr)
+        );
+    
+  //-------- fifo instance of read data --------
+    wire [DATA_WIDTH-1:0] fifo_rdata;
+    wire fifo_full_rdata, fifo_empty_rdata;
+    wire fifo_overflow_rdata, fifo_underflow_rdata;
+    reg fifo_rd_en_rdata;
+
+    // FIFO instance
+    asyn_fifo #(DATA_WIDTH, DATA_DEPTH) rd_data_fifo (
+        .wr_clk(pclk),
+        .rd_clk(aclk),
+        .rst(prst),
+
+        .wr_en(!pwrite && penable),
+        .rd_en(fifo_rd_en_rdata),
+
+        .wdata(prdata),
+        .rdata(fifo_rdata),
+
+        .full(fifo_full_rdata),
+        .empty(fifo_empty_rdata),
+        .overflow(fifo_overflow_rdata),
+        .underflow(fifo_underflow_rdata)
+        );
+  
+
+// --------------- APB FSM --------------
+typedef enum logic [2:0]
+{
+    IDLE,
+    WR_SETUP,
+    WR_ACCESS,
+    RD_SETUP,
+    RD_ACCESS
+} state_t;
+
+state_t state;
+
+always @(posedge pclk)begin
+    if(prst)begin
+        state <= IDLE;
+
+        psel    <= 1'b0;
+        penable <= 1'b0;
+        pwrite  <= 1'b0;
+        paddr   <= 1'b0;
+        pwdata  <= 1'b0;
+
+        fifo_rd_en_awaddr <= 1'b0;
+        fifo_rd_en_wdata  <= 1'b0;
+        fifo_rd_en_araddr <= 1'b0;
+        fifo_rd_en_rdata  <= 1'b0;
+
+        //prdata <= '0;
+    end
+    else begin
+        // defaults
+        fifo_rd_en_awaddr <= 1'b0;
+        fifo_rd_en_wdata  <= 1'b0;
+        fifo_rd_en_araddr <= 1'b0;
+        fifo_rd_en_rdata  <= 1'b0;
+        case(state)
+
+        // IDLE
+
+        IDLE:begin
+            psel    <= 1'b0;
+            penable <= 1'b0;
+
+            // Write has priority
+            if(!fifo_empty_awaddr && !fifo_empty_wdata)begin
+                fifo_rd_en_awaddr <= 1'b1;
+                fifo_rd_en_wdata  <= 1'b1;
+                state <= WR_SETUP;
+            end
+            else if(!fifo_empty_araddr)begin
+                fifo_rd_en_araddr <= 1'b1;
+                fifo_rd_en_rdata  <= 1'b1;
+                state <= RD_SETUP;
+            end
+                
+        end
+
+        // WRITE SETUP
+
+        WR_SETUP:begin
+            paddr   <= fifo_awaddr;
+            pwdata  <= fifo_wdata;
+            pwrite  <= 1'b1;
+            psel    <= 1'b1;
+            penable <= 1'b1;
+            state <= WR_ACCESS;
+        end
+
+        // WRITE ACCESS
+
+        WR_ACCESS:begin
+            psel    <= 1'b1;
+            penable <= 1'b1;
+            pwrite  <= 1'b1;
+            if(pready)begin
+                psel    <= 1'b1;
+                penable <= 1'b1;
+                state <= IDLE;
+            end
+        end
+
+
+        // READ SETUP
+
+        RD_SETUP:begin
+            paddr   <= fifo_araddr;
+            rdata   <= fifo_rdata;
+            pwdata  <= 1'b0;
+            pwrite  <= 1'b0;
+            psel    <= 1'b1;
+            penable <= 1'b1;
+            state <= RD_ACCESS;
+        end
+
+        // READ ACCESS
+
+        RD_ACCESS:begin
+            psel    <= 1'b1;
+            penable <= 1'b1;
+            pwrite  <= 1'b0;
+            rdata   <= fifo_rdata;
+
+            if(pready)begin
+                psel    <= 1'b1;
+                penable <= 1'b1;
+                state <= IDLE;
+            end
+        end
+
+        // DEFAULT
+
+        default:begin
+            state <= IDLE;
+        end
+
+        endcase
+    end
+end
+
+
+endmodule
+
+

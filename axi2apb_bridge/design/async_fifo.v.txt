@@ -1,0 +1,146 @@
+`timescale 1ns/1ps
+
+module async_gray_fifo #(
+    parameter WIDTH = 8,
+    parameter DEPTH = 16
+)(
+    input                   wr_clk,
+    input                   rd_clk,
+    input                   rst,
+
+    input                   wr_en,
+    input                   rd_en,
+
+    input  [WIDTH-1:0]      wdata,
+    output reg [WIDTH-1:0]  rdata,
+
+    output                  full,
+    output                  empty
+);
+
+    localparam ADDR = $clog2(DEPTH);
+
+    //---------------------------------------------------------
+    // Memory
+    //---------------------------------------------------------
+    reg [WIDTH-1:0] mem [0:DEPTH-1];
+
+    //---------------------------------------------------------
+    // Binary and Gray pointers
+    //---------------------------------------------------------
+    reg [ADDR:0] wptr_bin,  rptr_bin;
+    reg [ADDR:0] wptr_gray, rptr_gray;
+
+    //---------------------------------------------------------
+    // Pointer synchronizers
+    //---------------------------------------------------------
+    reg [ADDR:0] rptr_gray_sync1, rptr_gray_sync2;
+    reg [ADDR:0] wptr_gray_sync1, wptr_gray_sync2;
+
+    //---------------------------------------------------------
+    // Next pointer calculations
+    //---------------------------------------------------------
+    wire winc;
+    wire rinc;
+
+    assign winc = wr_en & ~full;
+    assign rinc = rd_en & ~empty;
+
+    wire [ADDR:0] wptr_bin_next;
+    wire [ADDR:0] rptr_bin_next;
+
+    wire [ADDR:0] wptr_gray_next;
+    wire [ADDR:0] rptr_gray_next;
+
+    assign wptr_bin_next  = wptr_bin + winc;
+    assign rptr_bin_next  = rptr_bin + rinc;
+
+    assign wptr_gray_next = wptr_bin_next ^ (wptr_bin_next >> 1);
+    assign rptr_gray_next = rptr_bin_next ^ (rptr_bin_next >> 1);
+
+    //---------------------------------------------------------
+    // WRITE LOGIC
+    //---------------------------------------------------------
+    always @(posedge wr_clk or posedge rst) begin
+        if (rst) begin
+            wptr_bin  <= 0;
+            wptr_gray <= 0;
+        end
+        else begin
+            if (winc)
+                mem[wptr_bin[ADDR-1:0]] <= wdata;
+
+            wptr_bin  <= wptr_bin_next;
+            wptr_gray <= wptr_gray_next;
+        end
+    end
+
+    //---------------------------------------------------------
+    // READ LOGIC
+    //---------------------------------------------------------
+    always @(posedge rd_clk or posedge rst) begin
+        if (rst) begin
+            rptr_bin  <= 0;
+            rptr_gray <= 0;
+            rdata     <= 0;
+        end
+        else begin
+            if (rinc)
+                rdata <= mem[rptr_bin[ADDR-1:0]];
+
+            rptr_bin  <= rptr_bin_next;
+            rptr_gray <= rptr_gray_next;
+        end
+    end
+
+    //---------------------------------------------------------
+    // Synchronize Read Pointer into Write Clock Domain
+    //---------------------------------------------------------
+    always @(posedge wr_clk or posedge rst) begin
+        if (rst) begin
+            rptr_gray_sync1 <= 0;
+            rptr_gray_sync2 <= 0;
+        end
+        else begin
+            rptr_gray_sync1 <= rptr_gray;
+            rptr_gray_sync2 <= rptr_gray_sync1;
+        end
+    end
+
+    //---------------------------------------------------------
+    // Synchronize Write Pointer into Read Clock Domain
+    //---------------------------------------------------------
+    always @(posedge rd_clk or posedge rst) begin
+        if (rst) begin
+            wptr_gray_sync1 <= 0;
+            wptr_gray_sync2 <= 0;
+        end
+        else begin
+            wptr_gray_sync1 <= wptr_gray;
+            wptr_gray_sync2 <= wptr_gray_sync1;
+        end
+    end
+
+    //---------------------------------------------------------
+    // FULL LOGIC
+    //---------------------------------------------------------
+    assign full =
+        (wptr_gray_next ==
+         {~rptr_gray_sync2[ADDR:ADDR-1],
+           rptr_gray_sync2[ADDR-2:0]});
+
+    //---------------------------------------------------------
+    // EMPTY LOGIC
+    //---------------------------------------------------------
+    assign empty =
+        (rptr_gray_next == wptr_gray_sync2);
+
+    //---------------------------------------------------------
+    // Depth Check
+    //---------------------------------------------------------
+    initial begin
+        if ((DEPTH & (DEPTH-1)) != 0)
+            $error("DEPTH must be power of 2");
+    end
+
+endmodule

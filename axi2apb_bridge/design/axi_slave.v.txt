@@ -1,0 +1,173 @@
+`timescale 1ns / 1ps
+
+module axi_slave(
+aclk,arst,
+//----------------WRITE_ADDR( AW )---------------//	
+awid,awaddr,awburst_length,awburst_size,awburst_type,awvalid,awready,
+//----------------WRITE DATA CHANNEL( W )--------//
+wid,wdata,wstrb,wlast,wvalid,wready,
+//----------------WRITE RESP CHANNEL( B )--------//
+bid,bresp,bvalid,bready,
+//----------------READ ADDR CHANNEL( AR )--------//
+arid,araddr,arburst_length,arburst_size,arburst_type,arvalid,arready,
+//----------------READ DATA/RESP CHANNEL( R )----//
+rid,rdata,rstrb,rlast,rresp,rvalid,rready
+);
+//----------------parameters---------------------//
+parameter ADDR_WIDTH 	= 32;
+parameter DATA_WIDTH 	= 32;
+parameter DATA_DEPTH    = 32;
+parameter BURST_LENGTH 	= 4;
+parameter STRB_SIZE  	= DATA_WIDTH/8;
+parameter BURST_SIZE 	= $clog2(STRB_SIZE);
+parameter ID_SIZE    	= $clog2(ADDR_WIDTH);
+parameter OKAY          = 2'b00;
+parameter EX_OKAY       = 2'b01;
+
+integer i;
+reg [DATA_WIDTH-1:0]mem[DATA_DEPTH-1:0];
+
+// I/O - ports
+input aclk;
+input arst;
+//-------WRITE_ADDR( AW )-------------------//	
+input [ID_SIZE-1:0]		awid;
+input [ADDR_WIDTH-1:0]	awaddr;
+input [7:0]				awburst_length;
+input [3:0]				awburst_size;
+input [1:0]				awburst_type;
+input 					awvalid;
+output reg				awready;
+//-------WRITE DATA CHANNEL( W )------------//
+input [ID_SIZE-1:0]		wid;
+input [DATA_WIDTH-1:0]	wdata;
+input [STRB_SIZE-1:0]	wstrb;
+input 					wlast;
+input 					wvalid;
+output reg 				wready;
+//-------WRITE RESP CHANNEL( B )------------//
+output reg [ID_SIZE-1:0]bid;
+output reg [1:0]		bresp;
+output reg 				bvalid;
+input					bready;
+//-------READ ADDR CHANNEL( AR )------------//
+input [ID_SIZE-1:0]   	arid;
+input [ADDR_WIDTH-1:0]	araddr;
+input [7:0] 			arburst_length;
+input [3:0]				arburst_size;
+input [1:0]				arburst_type;
+input 					arvalid;
+output reg 				arready;
+//-------READ DATA/RESP CHANNEL( R )--------//
+output reg [ID_SIZE-1:0] 	rid;
+output reg [DATA_WIDTH-1:0]	rdata;
+//input   [DATA_WIDTH-1:0]	rdata;
+output reg [STRB_SIZE-1:0]	rstrb;
+input 				 	 	rready;
+output reg				 	rlast;
+output reg [1:0]		 	rresp;
+output reg 				 	rvalid;
+
+//------------- temp values ----------------------
+reg [STRB_SIZE-1:0]	wstrb_temp;
+reg [ID_SIZE-1:0]   arid_temp;
+
+reg fifo_full_awaddr;
+reg fifo_full_wdata;
+
+always@(posedge aclk)begin
+	if(!arst)begin	
+		awready	<= 0;
+  		wready	<= 0;
+ 		bid		<= 0;
+ 	 	bresp	<= 0;
+ 	 	bvalid	<= 0;
+ 	 	arready	<= 0;
+ 	 	rid		<= 0;
+ 	 	//rdata	<= 0;
+ 	 	rstrb	<= 0;
+ 	 	rvalid	<= 0;
+ 	 	for(i=0;i<BURST_LENGTH;i=i+1) mem[i] <= 0;
+		//count <= 0;
+	    //state_A <= IDLE_A;
+	end
+	else begin
+   
+	//----------- WRITE ADDR CHANNEL ------------//
+		//if(awvalid)begin
+		if(!fifo_full_awaddr || awvalid)begin
+			awready <= 1'b1;
+		end
+		else begin
+			awready <= 1'b0;
+		end	
+		//----------- WRITE DATA CHANNEL ------------//
+		if(!fifo_full_wdata || wvalid)begin
+		//if(wvalid)begin
+			wready 	<= 1'b1;
+			mem[awaddr] <= wdata;
+			wstrb_temp <= wstrb;
+		end
+		else begin
+			wready <= 1'b0;
+		end
+	//---------- WRITE RESP CHANNEL -------------//
+		  if(wlast==1)begin
+			bid 	<= awid;
+			bresp 	<= EX_OKAY;
+			bvalid 	<= 1'b1;
+		      //------ reset------//
+		  end
+		  else  reset_wr_resp_ch();
+
+	//--------- READ ADDR CHANNEL ---------------//
+		//if(!fifo_full_araddr)begin
+		if(arvalid)begin	
+			arready <= 1'b1;
+			arid_temp <= arid;
+		end
+		else begin
+			arready	<= 1'b0;
+		end
+		
+	//-------- READ DATA RESP CHANNEL -----------//
+		if(!araddr==1'b0)begin
+		//@(posedge aclk);
+		//if(!fifo_full_rdata)begin
+		    for(i=0;i<=BURST_LENGTH;i=i+1)begin
+		    //@(posedge aclk);
+		          //rdata <= mem[araddr];
+		          
+				  rid 	<= arid;
+				  rstrb	<= wstrb_temp;
+			      rresp <= OKAY;
+				  rlast <= (i==BURST_LENGTH)? 1'b1 : 1'b0;
+				  rvalid <= 1'b1;
+				  //rdata  <= fifo_rdata;
+			end
+		//end	 
+		end
+		else	reset_rd_resp_ch();
+		
+	end
+end
+
+task reset_wr_resp_ch();
+begin
+//@(posedge aclk);
+	bid 	<= 1'b0;
+	bresp 	<= OKAY;
+	bvalid 	<= 1'b0;
+end
+endtask
+task reset_rd_resp_ch();
+begin
+	rid 	<= 1'b0;
+	rvalid 	<= 1'b0;
+	rlast	<= 1'b0;
+	rresp	<= OKAY;
+	rstrb   <= 1'b0;
+	rdata   <= 1'b0;
+end
+endtask
+endmodule
