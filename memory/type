@@ -1,0 +1,3 @@
+//  MEMORY DESIGN  //
+This design of memory contains of parameterized width(working for ant widths and size). With a functionally tested SV env ensuring modularity of the code.
+the code clear with no cdc faults, clean testbench and code simulations.
