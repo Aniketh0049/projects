@@ -1,0 +1,66 @@
+
+`define WIDTH 32
+`define DEPTH 32
+`define ADDR_WIDTH $clog2(`DEPTH)
+
+mailbox gen2bfm=new();
+int tx_count=10;
+int tx_no_count=0;
+
+
+
+`include "interface.sv"
+`include "tx.sv"
+`include "gen.sv"
+`include "bfm.sv"
+`include "mon.sv"
+`include "agent.sv"
+`include "env.sv"
+
+
+module top;
+  reg clk,rst;
+  mem_intf pif(clk,rst);
+  mem dut(.clk(clk),
+          .rst(rst),
+          .valid(pif.valid),
+          .ready(pif.ready),
+          .addr(pif.addr),
+          .wr_en(pif.wr_en),
+          .wr_d(pif.wr_d),
+          .read(pif.read));
+  
+  initial begin
+    clk=0;
+    forever #5 clk=~clk;
+  end
+  
+  initial begin
+    rst=1;
+    #20;
+    rst=0;
+  end
+
+mem_env env;
+  initial begin
+    env=new();
+    env.run();
+   
+  end
+  
+  initial begin
+    $dumpfile("mem.vcd");
+    $dumpvars();
+    wait(tx_no_count==2*tx_count);
+    #50;
+    $finish;
+  end
+endmodule
+
+
+  
+  
+  
+  
+  
+  

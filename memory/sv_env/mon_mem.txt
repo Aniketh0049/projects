@@ -1,0 +1,19 @@
+class mem_mon;
+  mem_tx tx;
+  virtual mem_intf vif;
+  
+  task run();
+    vip=top.pif;
+    forever begin
+      if(valid && ready) begin
+        tx=new();
+        @(posedge clk);
+        tx.addr=vif.addr;
+        tx.data= vif.wr_en? vif.wr_d: vif.read;
+        tx.wr_rd=vif.wr_en;
+        mon2cov.put(tx);
+        mon2sbd.put(tx);
+      end
+    end
+  endtask
+endclass

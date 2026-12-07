@@ -1,0 +1,11 @@
+`define WIDTH 32
+`define DEPTH 32
+`define ADDR_WIDTH $clog2(`DEPTH)
+
+interface mem_intf(input clk,rst);
+  bit valid,wr_en;
+  bit [`ADDR_WIDTH-1:0]addr;
+  bit [`WIDTH-1:0]wr_d;
+  bit [`WIDTH-1:0]read;
+  bit ready;
+  endinterface

@@ -1,0 +1,14 @@
+
+class mem_env;
+  mem_agent agent;
+  //mem_sbd sbd=new();
+  function new();
+    agent=new();
+  endfunction
+  task run();
+    fork
+      agent.run();
+      //sbd.run();
+    join
+  endtask
+endclass
