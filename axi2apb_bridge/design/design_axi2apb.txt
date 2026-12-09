@@ -1,0 +1,255 @@
+// Code your design here
+`timescale 1ns/1ps
+`default_nettype none
+
+// Asynchronous assertion, locally synchronized reset release.
+module reset_release(input clk, input reset_in, output reset_out);
+    reg [1:0] pipe;
+    always @(posedge clk or posedge reset_in)
+        if (reset_in) pipe <= 2'b11;
+        else pipe <= {pipe[0],1'b0};
+    assign reset_out = pipe[1];
+endmodule
+
+// Power-of-two depth >= 2. First-word-fall-through read interface:
+// rdata is the current head; rd_en consumes that head at rd_clk.
+module asyn_fifo #(parameter WIDTH=32, DEPTH=8)(
+    input wr_clk, rd_clk, rst,
+    input wr_en, rd_en,
+    input [WIDTH-1:0] wdata,
+    output [WIDTH-1:0] rdata,
+    output reg full, empty,
+    output reg overflow, underflow
+);
+    localparam A=$clog2(DEPTH);
+    localparam P=A+1;
+    reg [WIDTH-1:0] mem [0:DEPTH-1];
+    reg [P-1:0] wb, wg, rb, rg;
+    (* async_reg="true" *) reg [P-1:0] rg1, rg2, wg1, wg2;
+    wire [P-1:0] wbn=wb+(wr_en && !full);
+    wire [P-1:0] rbn=rb+(rd_en && !empty);
+    wire [P-1:0] wgn=(wbn>>1)^wbn;
+    wire [P-1:0] rgn=(rbn>>1)^rbn;
+    // Invert the two most-significant Gray pointer bits for full.
+    localparam [P-1:0] FULL_MASK=(1<<A)|(1<<(A-1));
+    assign rdata=mem[rb[A-1:0]];
+    initial begin
+        if (DEPTH<2 || (DEPTH & (DEPTH-1))!=0)
+            $fatal(1,"FIFO DEPTH must be a power of two >= 2");
+    end
+    always @(posedge wr_clk or posedge rst) begin
+        if (rst) begin
+            wb<=0; wg<=0; full<=0; overflow<=0;
+            rg1<=0; rg2<=0;
+        end else begin
+            rg1<=rg; rg2<=rg1;
+            wb<=wbn; wg<=wgn;
+            full <= (wgn==(rg2^FULL_MASK));
+            if (wr_en && !full) mem[wb[A-1:0]]<=wdata;
+            if (wr_en && full) overflow<=1;
+        end
+    end
+    always @(posedge rd_clk or posedge rst) begin
+        if (rst) begin
+            rb<=0; rg<=0; empty<=1; underflow<=0;
+            wg1<=0; wg2<=0;
+        end else begin
+            wg1<=wg; wg2<=wg1;
+            rb<=rbn; rg<=rgn;
+            empty <= (rgn==wg2);
+            if (rd_en && empty) underflow<=1;
+        end
+    end
+endmodule
+
+// Simple educational bridge: one outstanding burst total.
+// Supported: aligned full-width FIXED/INCR bursts, full WSTRB.
+// Original custom port names retained (WID/RSTRB are not AXI4 ports).
+// APB slave 0 only; no PSLVERR input in the original interface.
+module axi2apb #(
+    parameter ADDR_WIDTH=32, DATA_WIDTH=32, DATA_DEPTH=8,
+    parameter BURST_LENGTH=4,
+    parameter STRB_SIZE=DATA_WIDTH/8,
+    parameter BURST_SIZE=$clog2(STRB_SIZE),
+    parameter ID_SIZE=$clog2(ADDR_WIDTH)
+)(
+    input aclk, arst,
+    input [ID_SIZE-1:0] awid,
+    input [ADDR_WIDTH-1:0] awaddr,
+    input [7:0] awburst_length,
+    input [3:0] awburst_size,
+    input [1:0] awburst_type,
+    input awvalid, output awready,
+    input [ID_SIZE-1:0] wid,
+    input [DATA_WIDTH-1:0] wdata,
+    input [STRB_SIZE-1:0] wstrb,
+    input wlast, wvalid, output wready,
+    output [ID_SIZE-1:0] bid,
+    output [1:0] bresp, output bvalid, input bready,
+    input [ID_SIZE-1:0] arid,
+    input [ADDR_WIDTH-1:0] araddr,
+    input [7:0] arburst_length,
+    input [3:0] arburst_size,
+    input [1:0] arburst_type,
+    input arvalid, output arready,
+    output [ID_SIZE-1:0] rid,
+    output [DATA_WIDTH-1:0] rdata,
+    output [STRB_SIZE-1:0] rstrb,
+    output rlast, output [1:0] rresp,
+    output rvalid, input rready,
+    input pclk, prst,
+    output [3:0] psel,
+    output reg [ADDR_WIDTH-1:0] paddr,
+    output reg [DATA_WIDTH-1:0] pwdata,
+    input [DATA_WIDTH-1:0] prdata,
+    output reg pwrite, output penable, input pready
+);
+    wire reset_all=prst | ~arst;
+    wire ra, rp;
+    reset_release ar_reset(aclk,reset_all,ra);
+    reset_release pr_reset(pclk,reset_all,rp);
+
+    // Request: {write,last,id,address,data}; response: {write,last,id,data}.
+    localparam QW=2+ID_SIZE+ADDR_WIDTH+DATA_WIDTH;
+    localparam SW=2+ID_SIZE+DATA_WIDTH;
+    reg busy, write_active, read_generate;
+    reg [ID_SIZE-1:0] txn_id;
+    reg [ADDR_WIDTH-1:0] next_addr;
+    reg [7:0] beats_left;
+    reg [1:0] burst_kind;
+    wire qfull,qempty,sfull,sempty;
+    wire [QW-1:0] qhead;
+    wire [SW-1:0] shead;
+    wire qpush,qpop,spush,spop;
+    wire [QW-1:0] qin={write_active,(beats_left==0),txn_id,
+                                      next_addr,write_active?wdata:{DATA_WIDTH{1'b0}}};
+    wire swrite,slast;
+    wire [ID_SIZE-1:0] sid;
+    wire [DATA_WIDTH-1:0] sdata;
+    assign {swrite,slast,sid,sdata}=shead;
+    assign awready=!ra && !busy;
+    // Write priority only when AWVALID and ARVALID arrive together.
+    assign arready=!ra && !busy && !awvalid;
+    assign wready=!ra && write_active && !qfull;
+    assign qpush=!ra && !qfull &&
+                  ((write_active && wvalid) || read_generate);
+
+    // FIFO head stays stable until the AXI handshake consumes it.
+    assign bvalid=!ra && !sempty && swrite;
+    assign bid=bvalid?sid:{ID_SIZE{1'b0}};
+    assign bresp=2'b00;
+    assign rvalid=!ra && !sempty && !swrite;
+    assign rid=rvalid?sid:{ID_SIZE{1'b0}};
+    assign rdata=rvalid?sdata:{DATA_WIDTH{1'b0}};
+    assign rlast=rvalid && slast;
+    assign rresp=2'b00;
+    assign rstrb={STRB_SIZE{1'b1}};
+    assign spop=(bvalid && bready)||(rvalid && rready);
+
+    always @(posedge aclk or posedge ra) begin
+        if (ra) begin
+            busy<=0; write_active<=0; read_generate<=0;
+            txn_id<=0; next_addr<=0; beats_left<=0; burst_kind<=0;
+        end else begin
+            if (awvalid && awready) begin
+                busy<=1; write_active<=1;
+                txn_id<=awid; next_addr<=awaddr;
+                beats_left<=awburst_length; burst_kind<=awburst_type;
+            end else if (arvalid && arready) begin
+                busy<=1; read_generate<=1;
+                txn_id<=arid; next_addr<=araddr;
+                beats_left<=arburst_length; burst_kind<=arburst_type;
+            end
+            if (qpush) begin
+                if (burst_kind==2'b01) next_addr<=next_addr+STRB_SIZE;
+                if (beats_left==0) begin
+                    write_active<=0; read_generate<=0;
+                end else beats_left<=beats_left-1;
+            end
+            if ((bvalid && bready)||(rvalid && rready && rlast)) busy<=0;
+        end
+    end
+
+    // Request FIFO crosses AXI -> APB, response FIFO crosses APB -> AXI.
+    asyn_fifo #(QW,DATA_DEPTH) request_fifo(
+        .wr_clk(aclk),.rd_clk(pclk),.rst(reset_all),
+        .wr_en(qpush),.rd_en(qpop),.wdata(qin),.rdata(qhead),
+        .full(qfull),.empty(qempty),.overflow(),.underflow());
+    wire [SW-1:0] sin={pwrite,last_reg,id_reg,prdata};
+    asyn_fifo #(SW,DATA_DEPTH) response_fifo(
+        .wr_clk(pclk),.rd_clk(aclk),.rst(reset_all),
+        .wr_en(spush),.rd_en(spop),.wdata(sin),.rdata(shead),
+        .full(sfull),.empty(sempty),.overflow(),.underflow());
+
+    localparam IDLE=0, SETUP=1, ACCESS=2;
+    reg [1:0] state;
+    reg last_reg;
+    reg [ID_SIZE-1:0] id_reg;
+    assign qpop=!rp && state==IDLE && !qempty && !sfull;
+    assign psel=(!rp && state!=IDLE)?4'b0001:4'b0000;
+    assign penable=!rp && state==ACCESS;
+    // Capture APB data exactly on the completing access edge.
+    assign spush=!rp && state==ACCESS && pready && (!pwrite || last_reg);
+    always @(posedge pclk or posedge rp) begin
+        if (rp) begin
+            state<=IDLE; paddr<=0; pwdata<=0; pwrite<=0;
+            last_reg<=0; id_reg<=0;
+        end else case (state)
+            IDLE: if (qpop) begin
+                {pwrite,last_reg,id_reg,paddr,pwdata}<=qhead;
+                state<=SETUP;
+            end
+            SETUP: state<=ACCESS;
+            ACCESS: if (pready) state<=IDLE;
+            default: state<=IDLE;
+        endcase
+    end
+
+    // Simulation guardrails: unsupported traffic must not silently pass.
+    // synthesis translate_off
+    always @(posedge aclk) if (!ra) begin
+        if (awvalid && awready)
+            if (awburst_size!=BURST_SIZE || awburst_type>1 || awaddr%STRB_SIZE!=0)
+                $fatal(1,"Unsupported AW: use aligned full-width FIXED/INCR");
+        if (arvalid && arready)
+            if (arburst_size!=BURST_SIZE || arburst_type>1 || araddr%STRB_SIZE!=0)
+                $fatal(1,"Unsupported AR: use aligned full-width FIXED/INCR");
+        if (wvalid && wready) begin
+            if (wstrb!={STRB_SIZE{1'b1}} || wid!=txn_id)
+                $fatal(1,"Use full WSTRB and matching WID");
+            if (wlast!=(beats_left==0)) $fatal(1,"WLAST does not match AWLEN");
+        end
+    end
+    // synthesis translate_on
+endmodule
+
+// Simulation APB memory. Byte addresses, full-width word accesses.
+module apb_mem #(
+    parameter ADDR_WIDTH=32, DATA_WIDTH=32, DEPTH=4096,
+    parameter WAIT_CYCLES=2
+)(
+    input pclk,prst,psel,penable,pwrite,
+    input [ADDR_WIDTH-1:0] paddr,
+    input [DATA_WIDTH-1:0] pwdata,
+    output [DATA_WIDTH-1:0] prdata,
+    output pready, output pslverr
+);
+    localparam BYTES=DATA_WIDTH/8;
+    reg [DATA_WIDTH-1:0] mem [0:DEPTH-1];
+    integer wait_count;
+    integer i;
+    wire bad=(paddr%BYTES!=0)||(paddr/BYTES>=DEPTH);
+    assign pready=psel && penable && wait_count>=WAIT_CYCLES;
+    assign pslverr=psel && penable && bad;
+    assign prdata=bad?{DATA_WIDTH{1'b0}}:mem[paddr/BYTES];
+    initial for(i=0;i<DEPTH;i=i+1) mem[i]=0;
+    always @(posedge pclk or posedge prst) begin
+        if(prst) wait_count<=0;
+        else if(!psel || !penable) wait_count<=0;
+        else if(pready) begin
+            wait_count<=0;
+            if(pwrite && !bad) mem[paddr/BYTES]<=pwdata;
+        end else wait_count<=wait_count+1;
+    end
+endmodule
+`default_nettype wire
